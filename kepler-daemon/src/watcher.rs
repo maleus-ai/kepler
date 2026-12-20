@@ -58,6 +58,17 @@ fn is_content_modifying(kind: &EventKind) -> bool {
     kind.is_create() || kind.is_modify() || kind.is_remove()
 }
 
+/// Backend configuration shared by every file watcher.
+///
+/// Symlinks are not followed: the kqueue backend holds one open descriptor per
+/// watched entry, and a recursive walk that follows the symlinks of a pnpm
+/// `node_modules` visits the same packages through many paths — tens of
+/// thousands of descriptors for a single watcher, enough to exhaust the
+/// daemon's descriptor table and fail every later spawn.
+fn watcher_config() -> notify::Config {
+    notify::Config::default().with_follow_symlinks(false)
+}
+
 /// Message sent when a file change is detected
 #[derive(Debug, Clone)]
 pub struct FileChangeEvent {
@@ -136,6 +147,13 @@ impl FileWatcherActor {
 
     /// Collect all directories that need to be watched based on patterns.
     /// Only include patterns (not negated) determine which directories to watch.
+    ///
+    /// A relative pattern is watched from its literal prefix inside `default_dir`
+    /// (`src/**/*.ts` watches `<default_dir>/src`), since no path outside that
+    /// prefix can match it. It falls back to `default_dir` when the prefix does
+    /// not exist yet or climbs out with `..`. A directory nested in another
+    /// collected directory is dropped: the recursive watch of its ancestor
+    /// already covers it.
     fn collect_watch_dirs(patterns: &[String], default_dir: &Path) -> Vec<PathBuf> {
         let mut dirs: HashSet<PathBuf> = HashSet::new();
 
@@ -155,14 +173,29 @@ impl FileWatcherActor {
                     }
                 }
             } else {
-                // Relative pattern - use default working directory
-                dirs.insert(default_dir.to_path_buf());
+                let narrowed = extract_base_dir(pattern)
+                    .filter(|base| {
+                        base.components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    })
+                    .map(|base| default_dir.join(base))
+                    .filter(|dir| dir.is_dir());
+                dirs.insert(narrowed.unwrap_or_else(|| default_dir.to_path_buf()));
             }
         }
 
         // If no directories collected, use the default
         if dirs.is_empty() {
             dirs.insert(default_dir.to_path_buf());
+        }
+
+        let nested: Vec<PathBuf> = dirs
+            .iter()
+            .filter(|dir| dirs.iter().any(|other| other != *dir && dir.starts_with(other)))
+            .cloned()
+            .collect();
+        for dir in nested {
+            dirs.remove(&dir);
         }
 
         dirs.into_iter().collect()
@@ -189,7 +222,7 @@ impl FileWatcherActor {
             move |event: Result<notify::Event, notify::Error>| {
                 let _ = watcher_tx.send(event);
             },
-            notify::Config::default(),
+            watcher_config(),
         )?;
 
         // Watch all collected directories

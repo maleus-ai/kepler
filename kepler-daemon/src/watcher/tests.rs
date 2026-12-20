@@ -391,9 +391,115 @@ fn collect_watch_dirs_skips_negation_patterns() {
         "!**/*.test.ts".to_string(),
     ];
     let dirs = FileWatcherActor::collect_watch_dirs(&patterns, Path::new("/project"));
-    // Only the include pattern contributes the default dir
+    // Only the include pattern contributes a dir (its prefix does not exist, so the default)
     assert_eq!(dirs.len(), 1);
     assert!(dirs.contains(&PathBuf::from("/project")));
+}
+
+#[test]
+fn collect_watch_dirs_narrows_relative_pattern_to_its_prefix() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src/nested")).unwrap();
+    let patterns = vec!["src/**/*.ts".to_string(), "!**/*.test.ts".to_string()];
+    let dirs = FileWatcherActor::collect_watch_dirs(&patterns, tmp.path());
+    assert_eq!(dirs, vec![tmp.path().join("src")]);
+}
+
+#[test]
+fn collect_watch_dirs_falls_back_to_working_dir_for_a_missing_prefix() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let patterns = vec!["src/**/*.ts".to_string()];
+    let dirs = FileWatcherActor::collect_watch_dirs(&patterns, tmp.path());
+    assert_eq!(dirs, vec![tmp.path().to_path_buf()]);
+}
+
+#[test]
+fn collect_watch_dirs_does_not_narrow_a_prefix_that_climbs_out() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let wd = tmp.path().join("app");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(tmp.path().join("lib")).unwrap();
+    let patterns = vec!["../lib/**/*.ts".to_string()];
+    let dirs = FileWatcherActor::collect_watch_dirs(&patterns, &wd);
+    assert_eq!(dirs, vec![wd]);
+}
+
+#[test]
+fn collect_watch_dirs_drops_dirs_covered_by_an_ancestor() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    let patterns = vec!["src/**/*.ts".to_string(), "*.json".to_string()];
+    let dirs = FileWatcherActor::collect_watch_dirs(&patterns, tmp.path());
+    assert_eq!(dirs, vec![tmp.path().to_path_buf()]);
+}
+
+#[test]
+fn collect_watch_dirs_keeps_sibling_prefixes() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("config")).unwrap();
+    let patterns = vec!["src/**/*.ts".to_string(), "config/*.yaml".to_string()];
+    let mut dirs = FileWatcherActor::collect_watch_dirs(&patterns, tmp.path());
+    dirs.sort();
+    assert_eq!(dirs, vec![tmp.path().join("config"), tmp.path().join("src")]);
+}
+
+// --- descriptor footprint tests ---
+
+/// Number of descriptors the test process holds. Other tests run in parallel,
+/// so callers compare against a margin far above that noise.
+fn open_fd_count() -> usize {
+    std::fs::read_dir("/dev/fd").map(|d| d.count()).unwrap_or(0)
+}
+
+fn fill_dir(dir: &Path, files: usize) {
+    std::fs::create_dir_all(dir).unwrap();
+    for i in 0..files {
+        std::fs::write(dir.join(format!("f{i}.ts")), b"").unwrap();
+    }
+}
+
+fn watch_all(dirs: &[PathBuf]) -> RecommendedWatcher {
+    let mut watcher =
+        RecommendedWatcher::new(|_: notify::Result<notify::Event>| {}, watcher_config()).unwrap();
+    for dir in dirs {
+        watcher.watch(dir, RecursiveMode::Recursive).unwrap();
+    }
+    watcher
+}
+
+#[test]
+fn watching_a_prefixed_pattern_ignores_sibling_trees() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    fill_dir(&tmp.path().join("src"), 5);
+    fill_dir(&tmp.path().join("node_modules/pkg"), 1500);
+
+    let dirs = FileWatcherActor::collect_watch_dirs(&["src/**/*.ts".to_string()], tmp.path());
+    let before = open_fd_count();
+    let watcher = watch_all(&dirs);
+    let held = open_fd_count().saturating_sub(before);
+    drop(watcher);
+
+    assert!(held < 500, "watching src/ must not open node_modules; held {held} descriptors");
+}
+
+#[cfg(unix)]
+#[test]
+fn watcher_does_not_follow_symlinks() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("root");
+    fill_dir(&root.join("real"), 400);
+    for i in 0..4 {
+        std::os::unix::fs::symlink(root.join("real"), root.join(format!("link{i}"))).unwrap();
+    }
+
+    let before = open_fd_count();
+    let watcher = watch_all(std::slice::from_ref(&root));
+    let held = open_fd_count().saturating_sub(before);
+    drop(watcher);
+
+    // Following the four links would add 4 x 400 entries on a per-entry backend.
+    assert!(held < 1200, "symlinked trees must not be walked; held {held} descriptors");
 }
 
 // --- suppression tests ---
