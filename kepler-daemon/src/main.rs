@@ -389,6 +389,13 @@ async fn main() -> anyhow::Result<()> {
     // Configure allocator for aggressive memory return (jemalloc decay rates)
     kepler_daemon::allocator::configure();
 
+    #[cfg(unix)]
+    match kepler_daemon::fd_limit::raise_nofile_limit() {
+        Ok(Some((old, new))) => info!("Raised open file limit from {} to {}", old, new),
+        Ok(None) => {}
+        Err(e) => warn!("Failed to raise open file limit: {}", e),
+    }
+
     if let Some(fd_count) = kepler_daemon::fd_count::count_open_fds() {
         info!("FD count at daemon start: {}", fd_count);
     }

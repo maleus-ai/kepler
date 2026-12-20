@@ -16,6 +16,7 @@ pub mod env;
 pub mod errors;
 pub mod events;
 pub mod fd_count;
+pub mod fd_limit;
 pub mod hardening;
 pub mod health;
 pub mod hooks;
