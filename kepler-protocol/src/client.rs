@@ -45,6 +45,29 @@ pub struct Client {
 }
 
 impl Client {
+    /// Connect to the daemon, retrying while the socket refuses connections.
+    ///
+    /// A restarting daemon leaves its socket file in place until it listens
+    /// again, so connections are refused for the few seconds it spends
+    /// restoring configs. Refusals are retried every 100ms until `patience`
+    /// has elapsed; any other connect error, or a refusal past `patience`, is
+    /// returned as is.
+    pub async fn connect_with_patience(socket_path: &Path, patience: std::time::Duration) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + patience;
+        loop {
+            match Self::connect(socket_path).await {
+                Err(ClientError::Connect(e))
+                    if e.kind() == std::io::ErrorKind::ConnectionRefused
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    debug!("Daemon socket refused the connection, retrying: {}", e);
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Connect to the daemon at the given socket path
     pub async fn connect(socket_path: &Path) -> Result<Self> {
         let stream = UnixStream::connect(socket_path)

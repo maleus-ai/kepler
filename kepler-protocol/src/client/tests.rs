@@ -157,3 +157,59 @@ async fn is_daemon_running_returns_false_for_missing_socket() {
     let running = Client::is_daemon_running(Path::new("/tmp/nonexistent_kepler_test_12345")).await;
     assert!(!running);
 }
+
+/// A socket file left behind by a listener that is gone refuses connections,
+/// as the socket of a restarting daemon does until it listens again.
+fn stale_socket(path: &Path) {
+    drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+}
+
+#[tokio::test]
+async fn connect_with_patience_waits_for_a_restarting_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("test.sock");
+    stale_socket(&sock);
+
+    let server_sock = sock.clone();
+    let server = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        std::fs::remove_file(&server_sock).unwrap();
+        let listener = UnixListener::bind(&server_sock).unwrap();
+        let _ = listener.accept().await;
+    });
+
+    let result = Client::connect_with_patience(&sock, std::time::Duration::from_secs(5)).await;
+    assert!(result.is_ok(), "expected to connect once the daemon listens again");
+    server.abort();
+}
+
+#[tokio::test]
+async fn connect_with_patience_gives_up_on_a_dead_socket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("test.sock");
+    stale_socket(&sock);
+
+    let started = std::time::Instant::now();
+    let result = Client::connect_with_patience(&sock, std::time::Duration::from_millis(300)).await;
+    match result {
+        Err(ClientError::Connect(e)) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused),
+        Err(e) => panic!("Expected Connect error, got: {}", e),
+        Ok(_) => panic!("Expected error, got Ok"),
+    }
+    assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+}
+
+#[tokio::test]
+async fn connect_with_patience_does_not_wait_for_a_missing_socket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("missing.sock");
+
+    let started = std::time::Instant::now();
+    let result = Client::connect_with_patience(&sock, std::time::Duration::from_secs(5)).await;
+    match result {
+        Err(ClientError::Connect(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+        Err(e) => panic!("Expected Connect error, got: {}", e),
+        Ok(_) => panic!("Expected error, got Ok"),
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
