@@ -27,6 +27,10 @@ use tabled::{Table, Tabled};
 use tabled::settings::Style;
 use tracing_subscriber::EnvFilter;
 
+/// How long a refused daemon socket is retried before giving up: covers the
+/// window in which a restarting daemon restores its configs before listening.
+const DAEMON_RESTART_PATIENCE: Duration = Duration::from_secs(10);
+
 /// Kepler - A process orchestrator for managing application lifecycles
 #[derive(Parser, Debug)]
 #[command(name = "kepler")]
@@ -85,7 +89,7 @@ async fn run() -> Result<()> {
     // For other commands, we need the daemon to be running
     let daemon_socket = Daemon::get_socket_path()
         .map_err(|e| CliError::Server(format!("Cannot determine daemon socket path: {}", e)))?;
-    let client = match Client::connect(&daemon_socket).await {
+    let client = match Client::connect_with_patience(&daemon_socket, DAEMON_RESTART_PATIENCE).await {
         Ok(c) => c,
         Err(kepler_protocol::errors::ClientError::Connect(ref e))
             if e.kind() == std::io::ErrorKind::PermissionDenied =>
@@ -112,7 +116,10 @@ async fn run() -> Result<()> {
             if e.kind() == std::io::ErrorKind::ConnectionRefused =>
         {
             eprintln!("Cannot connect to daemon socket: {}", daemon_socket.display());
-            eprintln!("The socket exists but the connection was refused. The daemon may have crashed.");
+            eprintln!(
+                "The socket exists but kept refusing connections for {}s. The daemon may have crashed.",
+                DAEMON_RESTART_PATIENCE.as_secs()
+            );
             eprintln!("Try restarting it with: kepler daemon start -d");
             std::process::exit(2);
         }
